@@ -3,13 +3,13 @@
   "publisher": "beSW3892",
   "displayName": "Function Inspector",
   "description": "Browse, inspect, compare, and navigate functions across your active file or workspace.",
-  "version": "1.6.0",
+  "version": "2.0.122",
   "repository": {
     "type": "git",
     "url": "https://github.com/beSW3892/vscode-function-explorer.git"
   },
   "engines": {
-    "vscode": "^1.120.0"
+    "vscode": "^1.85.0"
   },
   "categories": [
     "Other"
@@ -21,23 +21,6 @@
   ],
   "contributes": {
     "menus": {
-      "functionInspector.settingsMenu": [
-        {
-          "command": "functionInspector.toggleDetails",
-          "group": "1_display@1",
-          "toggled": "functionInspector.showDetails"
-        },
-        {
-          "command": "functionInspector.toggleParameters",
-          "group": "1_display@2",
-          "toggled": "functionInspector.showParameters"
-        },
-        {
-          "command": "functionInspector.togglePaths",
-          "group": "1_display@3",
-          "toggled": "functionInspector.showPaths"
-        }
-      ],
       "view/item/context": [
         {
           "command": "functionInspector.copyFunctions",
@@ -54,14 +37,29 @@
       ],
       "view/title": [
         {
-          "command": "functionInspector.refresh",
-          "when": "view == functionInspectorSidebar",
+          "command": "functionInspector.showProviderWarning",
+          "when": "view == functionInspectorSidebar && functionInspector.hasProviderWarning",
           "group": "navigation@1"
         },
         {
-          "submenu": "functionInspector.settingsMenu",
-          "when": "view == functionInspectorSidebar",
+          "command": "functionInspector.clearProviderWarning",
+          "when": "view == functionInspectorSidebar && functionInspector.hasProviderWarning",
           "group": "navigation@2"
+        },
+        {
+          "command": "functionInspector.refresh",
+          "when": "view == functionInspectorSidebar",
+          "group": "navigation@3"
+        },
+        {
+          "command": "functionInspector.excludeFiles",
+          "when": "view == functionInspectorSidebar",
+          "group": "navigation@4"
+        },
+        {
+          "command": "functionInspector.settings",
+          "when": "view == functionInspectorSidebar",
+          "group": "navigation@5"
         }
       ],
       "commandPalette": [
@@ -75,13 +73,6 @@
         }
       ]
     },
-    "submenus": [
-      {
-        "id": "functionInspector.settingsMenu",
-        "label": "Function Inspector",
-        "icon": "$(list-selection)"
-      }
-    ],
     "commands": [
       {
         "command": "functionInspector.showFunctions",
@@ -93,8 +84,23 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "functionInspector.showProviderWarning",
+        "title": "Language Provider Warning",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "functionInspector.clearProviderWarning",
+        "title": "Clear Warning",
+        "icon": "$(close)"
+      },
+      {
+        "command": "functionInspector.excludeFiles",
+        "title": "Exclude Files",
+        "icon": "$(chevron-down)"
+      },
+      {
         "command": "functionInspector.settings",
-        "title": "Function Inspector: Settings",
+        "title": "Function Inspector: Display Options",
         "icon": "$(settings-gear)"
       },
       {
@@ -108,6 +114,10 @@
       {
         "command": "functionInspector.togglePaths",
         "title": "Toggle Paths"
+      },
+      {
+        "command": "functionInspector.toggleSummary",
+        "title": "Toggle Summary"
       },
       {
         "command": "functionInspector.showFile",
@@ -156,7 +166,7 @@
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
-    "@types/vscode": "^1.120.0",
+    "@types/vscode": "^1.85.0",
     "typescript": "^5.9.3"
   }
 }

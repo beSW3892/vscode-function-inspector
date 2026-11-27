@@ -6,11 +6,7 @@ import { FileItem } from './FileItem';
 import { ProviderRegistry } from './providers/ProviderRegistry';
 import { DisplayOptions } from './DisplayOptions';
 import { SymbolItem } from './SymbolItem';
-import {
-    FileStats,
-    WorkspaceStats
-}
-from './Stats';
+import { FileStats } from './Stats';
 export class FunctionProvider
 implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 {
@@ -23,7 +19,8 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 	{
 		showDetails: true,
 		showParameters: true,
-		showPaths: true
+		showPaths: true,
+		showSummary: true
 	};
 
     constructor(
@@ -34,21 +31,58 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
     }
 
 	private scanWorkspace = false;
-	private statsCache = new Map<string, FileStats>();
+	private statsCache = new Map<string, {
+		version: number;
+		stats: FileStats;
+	}>();
+	private statsRequests = new Map<string, {
+		version: number;
+		promise: Promise<FileStats>;
+	}>();
+	private symbolRequests = new Map<string, {
+		version: number;
+		promise: Promise<vscode.DocumentSymbol[] | undefined>;
+	}>();
+	private excludePatterns: string[] = [];
+	private workspaceStats: FileStats = {
+		functions: 0,
+		lines: 0,
+		functionLines: 0,
+		symbolsProvided: true
+	};
+	private workspaceFileCount = 0;
+	private selectedFiles: FileItem[] = [];
+	private selectedStats?: FileStats;
+	private selectionRequest = 0;
+	private scanSignature?: string;
+	private scanGeneration = 0;
+	private scanProgress?: {
+		processed: number;
+		total: number;
+		errors: number;
+	};
+	private lastScanErrors = 0;
+	private warningScanStarted = false;
+	private warningDismissed = false;
+	private missingProviderFiles: string[] = [];
 
 	private view?:vscode.TreeView<any>;
 
 	readonly onDidChangeTreeData = this.refreshEmitter.event;
 
-	private symbolCache =
-    	new Map<string,vscode.DocumentSymbol[]>();
+	private symbolCache = new Map<string, {
+		version: number;
+		symbols: vscode.DocumentSymbol[] | undefined;
+	}>();
 
 	private collectStats(
-		symbols: vscode.DocumentSymbol[]
+		symbols: vscode.DocumentSymbol[],
+		lines: number,
+		symbolsProvided: boolean
 	): FileStats
 	{
 		let functions = 0;
-		let lines = 0;
+		let functionLines = 0;
 
 		const walk =
 		(
@@ -61,7 +95,7 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 				{
 					functions++;
 
-					lines +=
+					functionLines +=
 						symbol.range.end.line -
 						symbol.range.start.line +
 						1;
@@ -77,7 +111,9 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 
 		return {
 			functions,
-			lines
+			lines,
+			functionLines,
+			symbolsProvided
 		};
 	}
 
@@ -108,37 +144,255 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		return results;
 	}
 
+	private addStats(
+		left: FileStats,
+		right: FileStats
+	): FileStats
+	{
+		return {
+			functions: left.functions + right.functions,
+			lines: left.lines + right.lines,
+			functionLines: left.functionLines + right.functionLines,
+			symbolsProvided:
+				left.symbolsProvided && right.symbolsProvided
+		};
+	}
+
+	get hasProviderWarning(): boolean
+	{
+		return (
+			this.warningScanStarted &&
+			!this.warningDismissed &&
+			this.missingProviderFiles.length > 0
+		);
+	}
+
+	getProviderWarningMessage(): string
+	{
+		const first = this.missingProviderFiles[0];
+		return this.missingProviderFiles.length === 1
+			? `This file does not have a language provider: ${first}.`
+			: `This file and others do not have a language provider. Example: ${first}.`;
+	}
+
+	private async setProviderWarningFiles(files: string[]): Promise<void>
+	{
+		this.missingProviderFiles = [...new Set(files)].sort();
+
+		await vscode.commands.executeCommand(
+			'setContext',
+			'functionInspector.hasProviderWarning',
+			this.hasProviderWarning
+		);
+	}
+
+	async clearProviderWarning(): Promise<void>
+	{
+		this.warningDismissed = true;
+		await vscode.commands.executeCommand(
+			'setContext',
+			'functionInspector.hasProviderWarning',
+			false
+		);
+	}
+
 	private async updateWorkspaceStats(
-		files: vscode.Uri[]
+		files: vscode.Uri[],
+		generation: number
 	): Promise<void>
 	{
-		let totalFunctions = 0;
-		let totalLines = 0;
+		this.workspaceStats = {
+			functions: 0,
+			lines: 0,
+			functionLines: 0,
+			symbolsProvided: true
+		};
+		this.workspaceFileCount = files.length;
+		this.scanProgress = {
+			processed: 0,
+			total: files.length,
+			errors: 0
+		};
+		this.lastScanErrors = 0;
+		const missingProviderFiles: string[] = [];
+		this.renderSummary();
 
-		const stats =
-			await Promise.all(
-				files.map(
-					file =>
-						this.getStats(file)
+		let processed = 0;
+		let lastProgressBucket = 0;
+		const concurrency = 8;
+
+		for(let index = 0; index < files.length; index += concurrency)
+		{
+			if(generation !== this.scanGeneration)
+			{
+				return;
+			}
+
+			const batch = files.slice(index, index + concurrency);
+			const results = await Promise.all(
+				batch.map(
+					async file =>
+					{
+						try
+						{
+							return {
+								file,
+								stats: await this.getStats(file)
+							};
+						}
+						catch(error)
+						{
+							console.error(
+								`Failed to scan ${file.toString()}`,
+								error
+							);
+							return { file, stats: undefined };
+						}
+					}
 				)
 			);
 
-		for(const fileStats of stats)
-		{
-			totalFunctions +=
-				fileStats.functions;
+			if(generation !== this.scanGeneration)
+			{
+				return;
+			}
 
-			totalLines +=
-				fileStats.lines;
+			for(const result of results)
+			{
+				const stats = result.stats;
+				if(stats)
+				{
+					this.workspaceStats =
+						this.addStats(this.workspaceStats, stats);
+
+					if(!stats.symbolsProvided)
+					{
+						missingProviderFiles.push(
+							vscode.workspace.asRelativePath(result.file)
+						);
+					}
+				}
+				else
+				{
+					this.scanProgress!.errors++;
+				}
+			}
+
+			processed += batch.length;
+			this.scanProgress!.processed = processed;
+
+			const progressBucket =
+				Math.floor(processed / files.length * 10);
+
+			if(
+				progressBucket > lastProgressBucket ||
+				processed === files.length
+			)
+			{
+				lastProgressBucket = progressBucket;
+				await this.setProviderWarningFiles(missingProviderFiles);
+				this.renderSummary();
+			}
 		}
 
-		if(this.view)
+		this.lastScanErrors = this.scanProgress?.errors ?? 0;
+		this.scanProgress = undefined;
+		this.renderSummary();
+	}
+
+	private startWorkspaceStats(files: vscode.Uri[]): void
+	{
+		const signature = files.map(file => file.toString()).join('\n');
+
+		if(this.scanSignature === signature)
 		{
-			this.view.message =
-				`${files.length} files • ` +
-				`${totalFunctions} functions • ` +
-				`${totalLines} function lines`;
+			return;
 		}
+
+		this.scanSignature = signature;
+		const generation = ++this.scanGeneration;
+		void this.updateWorkspaceStats(files, generation);
+	}
+
+	private renderSummary(): void
+	{
+		if(!this.view)
+		{
+			return;
+		}
+
+		if(!this.scanWorkspace || !this.displayOptions.showSummary)
+		{
+			this.view.message = undefined;
+			return;
+		}
+
+		const selected = this.selectedStats;
+		const format = (value: number, total: number) =>
+			selected !== undefined ? `${value} / ${total}` : `${total}`;
+		const progress = this.scanProgress
+			? `\nScanning ${Math.floor(this.scanProgress.processed / Math.max(this.scanProgress.total, 1) * 100)}% (${this.scanProgress.processed}/${this.scanProgress.total})`
+			: '';
+		const errors = this.scanProgress?.errors ?? this.lastScanErrors;
+		const errorText = errors > 0 ? ` • ${errors} scan errors` : '';
+		this.view.message =
+			`• Files: ${format(this.selectedFiles.length, this.workspaceFileCount)} • ` +
+			`Lines: ${format(selected?.lines ?? 0, this.workspaceStats.lines)}\n\n\n` +
+			`• Functions: ${format(selected?.functions ?? 0, this.workspaceStats.functions)} • ` +
+			`Function lines: ${format(selected?.functionLines ?? 0, this.workspaceStats.functionLines)}` +
+			`${progress}${errorText}`;
+	}
+
+	async setSelectedFiles(files: FileItem[]): Promise<void>
+	{
+		this.selectedFiles = files;
+		this.selectedStats = undefined;
+		const request = ++this.selectionRequest;
+		this.renderSummary();
+
+		if(files.length === 0)
+		{
+			return;
+		}
+
+		let selectedStats: FileStats = {
+			functions: 0,
+			lines: 0,
+			functionLines: 0,
+			symbolsProvided: true
+		};
+
+		try
+		{
+			for(let index = 0; index < files.length; index += 8)
+			{
+				const batch = files.slice(index, index + 8);
+				const results = await Promise.all(
+					batch.map(file => this.getStats(file.uri))
+				);
+
+				for(const stats of results)
+				{
+					selectedStats = this.addStats(selectedStats, stats);
+				}
+
+				if(request !== this.selectionRequest)
+				{
+					return;
+				}
+			}
+		}
+		catch(error)
+		{
+			console.error('Failed to calculate selected file statistics', error);
+			vscode.window.showErrorMessage(
+				'Unable to calculate selected file statistics. See the extension logs.'
+			);
+			return;
+		}
+
+		this.selectedStats = selectedStats;
+		this.renderSummary();
 	}
 
 	private makeSymbol(
@@ -185,29 +439,56 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		);
 	}
 
-	private async getSymbols(uri: vscode.Uri)
+    private async getSymbols(
+        uri: vscode.Uri,
+        document?: vscode.TextDocument
+    )
     {
         const key = uri.toString();
+        const doc = document ??
+            await vscode.workspace.openTextDocument(uri);
+        const version = doc.version;
 
-        if (this.symbolCache.has(key)) {
-            return this.symbolCache.get(key)!;
+        const cached = this.symbolCache.get(key);
+        if(cached?.version === version)
+        {
+            return cached.symbols;
         }
 
-        try {
-            const document =
-                await vscode.workspace.openTextDocument(uri);
+        const pending = this.symbolRequests.get(key);
+        if(pending?.version === version)
+        {
+            return pending.promise;
+        }
 
-            const symbols =
-                await this.registry.getSymbols(document);
-
-            this.symbolCache.set(key, symbols);
+        const promise = this.registry.getSymbols(doc).then(symbols =>
+        {
+            if(doc.version === version)
+            {
+                this.symbolCache.set(key, { version, symbols });
+            }
 
             return symbols;
-        }
-        catch (err) {
-            console.error(err);
-            return [];
-        }
+        });
+        this.symbolRequests.set(key, { version, promise });
+        void promise.then(
+            () =>
+            {
+                if(this.symbolRequests.get(key)?.promise === promise)
+                {
+                    this.symbolRequests.delete(key);
+                }
+            },
+            () =>
+            {
+                if(this.symbolRequests.get(key)?.promise === promise)
+                {
+                    this.symbolRequests.delete(key);
+                }
+            }
+        );
+
+        return promise;
     }
 
 	private async getStats(
@@ -215,39 +496,111 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 	)
 	{
 		const key = uri.toString();
+		const document =
+			await vscode.workspace.openTextDocument(uri);
+		const version = document.version;
 
-		if(this.statsCache.has(key))
+		const cached = this.statsCache.get(key);
+		if(cached?.version === version)
 		{
-			return this.statsCache.get(key)!;
+			return cached.stats;
 		}
 
-		const symbols =
-			await this.getSymbols(uri);
+		const pending = this.statsRequests.get(key);
+		if(pending?.version === version)
+		{
+			return pending.promise;
+		}
 
-		const stats =
-			this.collectStats(symbols);
+		const promise = this.getSymbols(uri, document).then(symbols =>
+		{
+			const stats = this.collectStats(
+				symbols ?? [],
+				document.lineCount,
+				symbols !== undefined
+			);
 
-		this.statsCache.set(
-			key,
-			stats
+			if(document.version === version)
+			{
+				this.statsCache.set(key, { version, stats });
+			}
+
+			return stats;
+		});
+		this.statsRequests.set(key, { version, promise });
+		void promise.then(
+			() =>
+			{
+				if(this.statsRequests.get(key)?.promise === promise)
+				{
+					this.statsRequests.delete(key);
+				}
+			},
+			() =>
+			{
+				if(this.statsRequests.get(key)?.promise === promise)
+				{
+					this.statsRequests.delete(key);
+				}
+			}
 		);
 
-		return stats;
+		return promise;
 	}
 
-    private getWorkspacePattern()
-    {
-        const extensions =
-            this.registry.getExtensions();
+	private getExcludePattern(): string | undefined
+	{
+		if(this.excludePatterns.length === 0)
+		{
+			return undefined;
+		}
 
-        const patterns =
-            extensions.map(
-                extension =>
-                    `**/*${extension}`
-            );
+		const patterns = this.excludePatterns.flatMap(pattern =>
+		{
+			const normalized = pattern
+				.replace(/\\/g, '/')
+				.replace(/^\/+/, '');
+			const isGlob = /[*?{}\[\]]/.test(normalized);
+			const base = isGlob
+				? normalized.startsWith('**/')
+					? normalized
+					: `**/${normalized}`
+				: `**/${normalized.replace(/\/+$/, '')}`;
 
-        return `{${patterns.join(",")}}`;
-    }
+			return normalized.endsWith('/')
+				? [`${base}/**`]
+				: [base, `${base}/**`];
+		});
+
+		return `{${patterns.join(',')}}`;
+	}
+
+	getExcludePatterns(): string[]
+	{
+		return [...this.excludePatterns];
+	}
+
+	setExcludePatterns(patterns: string[]): void
+	{
+		this.excludePatterns = patterns;
+		this.scanSignature = undefined;
+		this.selectedFiles = [];
+		this.selectedStats = undefined;
+		this.selectionRequest++;
+		this.refresh();
+	}
+
+	getDisplayOptions(): DisplayOptions
+	{
+		return { ...this.displayOptions };
+	}
+
+	setDisplayOptions(options: DisplayOptions): void
+	{
+		this.displayOptions = { ...options };
+		this.renderSummary();
+		this.refresh();
+	}
 
 	clearCache(
     uri:vscode.Uri
@@ -258,6 +611,12 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 
 		this.symbolCache.delete(key);
 		this.statsCache.delete(key);
+		if(this.selectedFiles.some(file => file.uri.toString() === key))
+		{
+			this.selectedStats = undefined;
+		}
+		this.scanSignature = undefined;
+		this.scanGeneration++;
 	}
 
 	setView(
@@ -268,15 +627,32 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		this.view = view;
 	}
 
-	setFileMode()
+	async setFileMode(): Promise<void>
 	{
 		this.scanWorkspace = false;
+		this.warningScanStarted = true;
+		this.warningDismissed = false;
+		await this.setProviderWarningFiles([]);
+		const editor = vscode.window.activeTextEditor;
+		if(editor)
+		{
+			this.clearCache(editor.document.uri);
+		}
+		this.scanProgress = undefined;
+		this.lastScanErrors = 0;
+		this.selectedFiles = [];
+		this.selectedStats = undefined;
+		this.view && (this.view.message = undefined);
 		this.refresh();
 	}
 
-	setFolderMode()
+	async setFolderMode(): Promise<void>
 	{
 		this.scanWorkspace = true;
+		this.warningScanStarted = true;
+		this.warningDismissed = false;
+		this.scanSignature = undefined;
+		await this.setProviderWarningFiles([]);
 		this.refresh();
 	}
 
@@ -286,6 +662,15 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		{
 			this.symbolCache.clear();
 			this.statsCache.clear();
+			this.scanSignature = undefined;
+			this.scanGeneration++;
+			this.scanProgress = undefined;
+			this.lastScanErrors = 0;
+		}
+
+		if(this.scanWorkspace && this.selectedFiles.length > 0)
+		{
+			void this.setSelectedFiles(this.selectedFiles);
 		}
 
 		this.refreshEmitter.fire();
@@ -321,6 +706,17 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		return this.displayOptions.showPaths;
 	}
 
+	toggleSummary(): boolean
+	{
+		this.displayOptions.showSummary =
+			!this.displayOptions.showSummary;
+
+		this.renderSummary();
+		this.refresh();
+
+		return this.displayOptions.showSummary;
+	}
+
 	private sortSymbols(
 		symbols: vscode.DocumentSymbol[]
 	): vscode.DocumentSymbol[]
@@ -333,7 +729,7 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 	}
 
     getTreeItem(
-	    item: SymbolItem | DetailItem | FileItem
+        item: SymbolItem | DetailItem | FileItem
 	): vscode.TreeItem
 	{
 		return item;
@@ -404,7 +800,7 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 			const symbols =
 				await this.getSymbols(
 					element.uri
-				);
+				) ?? [];
 
 			return this.sortSymbols(symbols)
 				.filter(
@@ -478,7 +874,8 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 		{
 			const files =
 				await vscode.workspace.findFiles(
-					this.getWorkspacePattern()
+					'**/*',
+					this.getExcludePattern()
 				);
 
 			files.sort(
@@ -490,9 +887,7 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 						)
 			);
 
-			void this.updateWorkspaceStats(
-				files
-			);
+			this.startWorkspaceStats(files);
 
 			return files.map(
 				file =>
@@ -515,12 +910,29 @@ implements vscode.TreeDataProvider<SymbolItem | DetailItem | FileItem>
 			await this.getSymbols(
 				editor.document.uri
 			);
+		await this.setProviderWarningFiles(
+			symbols === undefined
+				? [vscode.workspace.asRelativePath(editor.document.uri)]
+				: []
+		);
 
-		return this.sortSymbols(symbols)
+		const displayableSymbols = this.sortSymbols(symbols ?? [])
 			.filter(
 				symbol =>
 					this.isDisplayableSymbol(symbol)
-			)
+			);
+
+		if(displayableSymbols.length === 0)
+		{
+			return [
+				new FileItem(
+					editor.document.uri,
+					this.displayOptions.showPaths
+				)
+			];
+		}
+
+		return displayableSymbols
 			.map(
 				symbol =>
 					this.makeSymbol(

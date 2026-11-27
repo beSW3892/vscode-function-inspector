@@ -5,6 +5,7 @@ import { DocumentSymbolAnalyzer } from './providers/DocumentSymbolAnalyzer';
 import { FunctionProvider } from './FunctionProvider';
 import { FileItem } from './FileItem';
 import { SymbolItem } from './SymbolItem';
+import { DisplayOptions } from './DisplayOptions';
 
 export async function activate(
     context:
@@ -33,6 +34,12 @@ export async function activate(
 		new FunctionProvider(
 			registry
 		);
+
+	await vscode.commands.executeCommand(
+		'setContext',
+		'functionInspector.hasProviderWarning',
+		false
+	);
 	
 	await vscode.commands.executeCommand(
         'setContext',
@@ -52,6 +59,12 @@ export async function activate(
         true
     );
 
+	await vscode.commands.executeCommand(
+		'setContext',
+		'functionInspector.showSummary',
+		true
+	);
+
     const tree =
     vscode.window.createTreeView(
         'functionInspectorSidebar',
@@ -64,11 +77,25 @@ export async function activate(
 
 	provider.setView(tree);
 
+	let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+
     context.subscriptions.push(
 		vscode.window.onDidChangeActiveTextEditor(
 			() =>
 			{
 				provider.refresh();
+			}
+		),
+
+		tree.onDidChangeSelection(
+			event =>
+			{
+				provider.setSelectedFiles(
+					event.selection.filter(
+						(item): item is FileItem =>
+							item instanceof FileItem
+					)
+				);
 			}
 		),
 
@@ -78,17 +105,20 @@ export async function activate(
 				provider.clearCache(
 					e.document.uri
 				);
-				provider.refresh();
-			}
-		),
 
-		vscode.workspace.onDidSaveTextDocument( 
-			doc =>
-			{
-				provider.clearCache(
-					doc.uri
+				if(refreshTimer)
+				{
+					clearTimeout(refreshTimer);
+				}
+
+				refreshTimer = setTimeout(
+					() =>
+					{
+						refreshTimer = undefined;
+						provider.refresh();
+					},
+					250
 				);
-				provider.refresh();
 			}
 		),
 
@@ -217,17 +247,17 @@ export async function activate(
 
 		vscode.commands.registerCommand( // showFile
 			'functionInspector.showFile',
-			() =>
+			async () =>
 			{
-				provider.setFileMode();
+				await provider.setFileMode();
 			}
 		),
 
 		vscode.commands.registerCommand( // showFolder
 			'functionInspector.showFolder',
-			() =>
+			async () =>
 			{
-				provider.setFolderMode();
+				await provider.setFolderMode();
 			}
 		),
 
@@ -236,6 +266,139 @@ export async function activate(
 			() =>
 			{
 				provider.refresh(true);
+			}
+		),
+
+		vscode.commands.registerCommand(
+			'functionInspector.showProviderWarning',
+			() =>
+			{
+				vscode.window.showWarningMessage(
+					provider.getProviderWarningMessage()
+				);
+			}
+		),
+
+		vscode.commands.registerCommand(
+			'functionInspector.clearProviderWarning',
+			async () =>
+			{
+				await provider.clearProviderWarning();
+			}
+		),
+
+		vscode.commands.registerCommand(
+			'functionInspector.excludeFiles',
+			async () =>
+			{
+				const value =
+					await vscode.window.showInputBox({
+						prompt: 'Exclude files from workspace scans',
+						placeHolder: '**/node_modules/**, **/*.generated.ts',
+						value: provider.getExcludePatterns().join(', ')
+					});
+
+				if(value === undefined)
+				{
+					return;
+				}
+
+				const patterns =
+					[...new Set(
+						value.split(',')
+							.map(pattern => pattern.trim())
+							.filter(Boolean)
+					)];
+
+				await context.workspaceState.update(
+					'functionInspector.excludePatterns',
+					patterns
+				);
+
+				provider.setExcludePatterns(patterns);
+			}
+		),
+
+		vscode.commands.registerCommand(
+			'functionInspector.settings',
+			async () =>
+			{
+				const current = provider.getDisplayOptions();
+				const items: Array<
+					vscode.QuickPickItem & {
+						option: keyof DisplayOptions;
+					}
+				> = [
+					{
+						label: 'Function details',
+						option: 'showDetails',
+						picked: current.showDetails
+					},
+					{
+						label: 'Parameters',
+						option: 'showParameters',
+						picked: current.showParameters
+					},
+					{
+						label: 'Paths',
+						option: 'showPaths',
+						picked: current.showPaths
+					},
+					{
+						label: 'Summary',
+						option: 'showSummary',
+						picked: current.showSummary
+					}
+				];
+
+				const selected =
+					await vscode.window.showQuickPick(
+						items,
+						{
+							canPickMany: true,
+							placeHolder: 'Checked options are enabled'
+						}
+					);
+
+				if(selected === undefined)
+				{
+					return;
+				}
+
+				const enabled = new Set(
+					selected.map(item => item.option)
+				);
+				const options: DisplayOptions = {
+					showDetails: enabled.has('showDetails'),
+					showParameters: enabled.has('showParameters'),
+					showPaths: enabled.has('showPaths'),
+					showSummary: enabled.has('showSummary')
+				};
+
+				provider.setDisplayOptions(options);
+
+				await Promise.all([
+					vscode.commands.executeCommand(
+						'setContext',
+						'functionInspector.showDetails',
+						options.showDetails
+					),
+					vscode.commands.executeCommand(
+						'setContext',
+						'functionInspector.showParameters',
+						options.showParameters
+					),
+					vscode.commands.executeCommand(
+						'setContext',
+						'functionInspector.showPaths',
+						options.showPaths
+					),
+					vscode.commands.executeCommand(
+						'setContext',
+						'functionInspector.showSummary',
+						options.showSummary
+					)
+				]);
 			}
 		),
 
@@ -318,5 +481,37 @@ export async function activate(
 				);
 			}
 		),
+
+		vscode.commands.registerCommand(
+			'functionInspector.toggleSummary',
+			async () =>
+			{
+				const enabled =
+					provider.toggleSummary();
+
+				await vscode.commands.executeCommand(
+					'setContext',
+					'functionInspector.showSummary',
+					enabled
+				);
+			}
+		),
     );
+
+	provider.setExcludePatterns(
+		context.workspaceState.get<string[]>(
+			'functionInspector.excludePatterns',
+			[]
+		)
+	);
+
+	context.subscriptions.push({
+		dispose: () =>
+		{
+			if(refreshTimer)
+			{
+				clearTimeout(refreshTimer);
+			}
+		}
+	});
 }

@@ -38,7 +38,7 @@ Command:
 Function Inspector: Workspace
 ```
 
-Scans supported files across the workspace.
+Lists files across the workspace, including files without function symbols.
 
 Features:
 
@@ -46,9 +46,23 @@ Features:
 * File icons *(theme dependent)*
 * Open files directly
 * Browse functions by file
-* Workspace statistics
+* Workspace function and line statistics
+* Scan progress updates every 10% of files
 
 Clicking a file node opens the editor.
+Select one or more files to see their function, line, and function-line counts against workspace totals.
+
+Function discovery uses VS Code's document symbol providers, so functions appear when an installed language extension provides symbols for that file type. Files without symbols remain visible with a generic file icon and can still be opened. Files that VS Code cannot read as text may be listed but will not have line or function statistics.
+
+### Excluding files
+
+Use the down-arrow button in the sidebar toolbar to enter comma-separated file names or glob patterns, for example:
+
+```txt
+**/node_modules/**, **/*.generated.ts
+```
+
+File names are matched anywhere in the workspace. Patterns are saved for the workspace and applied to future scans. Clear the input to remove all exclusions.
 
 ## Sidebar Controls
 
@@ -78,16 +92,11 @@ Quickly collapse the entire explorer tree.
 
 ### Display Settings
 
-Available options include:
+Open **Display Options** to choose which items are enabled. Checked options are on.
 
-Toggle Function Details
-    - Shows Number of lines and range
-Toggle Parameters
-    - Shows function name (dependent on symbol provider)
-Toggle Paths
-    - Shows only file name
+Options include function details, parameters, paths, and the workspace summary.
 
-These settings allow the tree to be customized depending on how much information you want displayed.
+The workspace summary shows file and line counts, then function and function-line counts on the next line. Selecting files shows their counts against workspace totals. If a language provider is missing for any scanned file, a warning appears in the summary.
 
 ## Function Actions
 
@@ -136,7 +145,7 @@ Function Inspector caches:
 * document symbols
 * calculated statistics
 
-Use **Refresh Button** to perform a hard reset when results appear stale.
+Cached results are reused for unchanged documents and invalidated when a document is edited. Use **Refresh** to clear the cache and rescan.
 
 # Known Issues
 
@@ -160,9 +169,7 @@ Results vary by:
 
 ## Large Workspaces
 
-Very large workspaces may experience slower scans.
-
-Workspace mode currently searches supported source files and requests symbol information for discovered files.
+Workspace scans process up to eight files at a time to avoid overwhelming language providers. Progress and statistics update as each 10% of files is processed. Exclude generated or otherwise unnecessary files with the toolbar input to reduce scan time.
 
 Performance depends heavily on language provider performance.
 
@@ -216,3 +223,18 @@ Features:
     - Function path display
     - Function detail display
 * Expanded symbol support across a wider range of languages
+
+## 2.0.122
+
+Last one kinda broke it but we back
+
+Features: 
+
+* Status on scanning
+* Updated stats
+    - Number of Files
+    - Stats per selected files
+    - Hide stats
+* Scanning exclusion
+* Language provider detection
+* Faster scanning

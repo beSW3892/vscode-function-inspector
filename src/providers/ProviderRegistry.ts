@@ -14,17 +14,6 @@ export class ProviderRegistry
         this.analyzers.push(analyzer);
     }
 
-    getExtensions(): string[]
-    {
-        return [
-            ...new Set(
-                this.analyzers.flatMap(
-                    analyzer => analyzer.extensions
-                )
-            )
-        ];
-    }
-
     async getSymbols(
         document: vscode.TextDocument
     )
@@ -36,7 +25,7 @@ export class ProviderRegistry
 
         if (!analyzer)
         {
-            return [];
+            return undefined;
         }
 
         return analyzer.getSymbols(document);
